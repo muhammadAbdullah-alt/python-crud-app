@@ -85,6 +85,29 @@ def fetch_user_by_id(user_id):
     return row
 
 
+# Sample users restored by the demo reset button (live demo only).
+DEMO_USERS = [
+    ("Ali Raza", "ali.raza@example.com", "demo123"),
+    ("Sara Khan", "sara.khan@example.com", "demo123"),
+    ("Ahmed Malik", "ahmed.malik@example.com", "demo123"),
+]
+
+
+def reset_demo_data():
+    """Delete all users and restore the sample users (hashed passwords)."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM user")
+    for name, email, password in DEMO_USERS:
+        cursor.execute(
+            "INSERT INTO user (name, email, password) VALUES (%s, %s, %s)",
+            (name, email, hash_password(password)),
+        )
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+
 # --- 2. HTML Template (Form + User Table) ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -345,6 +368,19 @@ HTML_PAGE = """<!DOCTYPE html>
             background: rgba(244, 63, 94, 0.52);
             color: #ffffff;
         }}
+
+        /* Demo reset (live demo only) */
+        .reset-form {{
+            position: relative;
+            z-index: 1;
+            margin-top: 18px;
+            text-align: center;
+        }}
+        .reset-form p {{
+            color: rgba(255, 255, 255, 0.6);
+            font-size: 12.5px;
+            margin: 0 0 8px 0;
+        }}
     </style>
 </head>
 <body>
@@ -392,6 +428,12 @@ HTML_PAGE = """<!DOCTYPE html>
             </tbody>
         </table>
     </div>
+
+    <form action="/" method="POST" class="reset-form" onsubmit="return confirm('Reset the demo? This deletes all users and restores the 3 sample users.');">
+        <p>Public demo — anyone can add, edit or delete users.</p>
+        <input type="hidden" name="action" value="reset">
+        <button type="submit" class="btn delete-btn">Reset demo data</button>
+    </form>
 
     <script>
     // Remove the one-time ?msg= banner from the address bar once it has
@@ -481,36 +523,94 @@ def render_page(message="", edit_user=None):
     )
 
 
-# --- 4. Request Handler Routing ---
+# --- 4. Shared request logic (the local server and the WSGI app both use this) ---
+def resolve_get(query_params):
+    """Work out the banner message and edit user for a GET request."""
+    edit_user = None
+    if 'edit' in query_params:
+        user_id = query_params['edit'][0]
+        if user_id.isdigit():
+            edit_user = fetch_user_by_id(user_id)
+
+    # Status banner set by the POST redirect (?msg=added/updated/deleted/reset)
+    message = ""
+    msg = query_params.get('msg', [None])[0]
+    msg_id = query_params.get('id', [''])[0]
+    if msg == "added":
+        message = "User added to database!"
+    elif msg == "updated":
+        message = f"User ID {html.escape(msg_id)} updated!"
+    elif msg == "deleted":
+        message = f"User ID {html.escape(msg_id)} deleted!"
+    elif msg == "reset":
+        message = "Demo data reset!"
+    return message, edit_user
+
+
+def handle_form_action(parsed_data):
+    """Carry out one POST action; returns the redirect location."""
+    action = parsed_data.get('action', ['add'])[0]
+    # Redirect after every POST (Post/Redirect/Get): the browser gets a
+    # response immediately, and a refresh never resubmits the form.
+    if action == "add":
+        name = parsed_data.get('name', [''])[0]
+        email = parsed_data.get('email', [''])[0]
+        password = parsed_data.get('password', [''])[0]
+        save_to_database(name, email, password)
+        return "/?msg=added"
+    if action == "update":
+        user_id = parsed_data.get('id', [''])[0]
+        name = parsed_data.get('name', [''])[0]
+        email = parsed_data.get('email', [''])[0]
+        password = parsed_data.get('password', [''])[0]
+        update_in_database(user_id, name, email, password)
+        return "/?msg=updated&id=" + quote(user_id, safe='')
+    if action == "delete":
+        user_id = parsed_data.get('id', [''])[0]
+        delete_from_database(user_id)
+        return "/?msg=deleted&id=" + quote(user_id, safe='')
+    if action == "reset":
+        reset_demo_data()
+        return "/?msg=reset"
+    return "/"
+
+
+def application(environ, start_response):
+    """WSGI entry point for hosts such as PythonAnywhere.
+
+    Reuses the same request logic as the local server, so the local
+    run (python server.py) and the hosted version behave identically.
+    """
+    method = environ.get("REQUEST_METHOD", "GET").upper()
+    if method == "POST":
+        try:
+            length = int(environ.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            length = 0
+        raw = environ["wsgi.input"].read(length).decode("utf-8") if length > 0 else ""
+        location = handle_form_action(parse_qs(raw)) if length > 0 else "/"
+        start_response("303 See Other", [("Location", location)])
+        return [b""]
+    query_params = parse_qs(environ.get("QUERY_STRING", ""))
+    message, edit_user = resolve_get(query_params)
+    body = render_page(message=message, edit_user=edit_user).encode("utf-8")
+    start_response("200 OK", [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+    ])
+    return [body]
+
+
+# --- 5. Request Handler Routing ---
 class FormHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
-        parsed_url = urlparse(self.path)
-        query_params = parse_qs(parsed_url.query)
-
-        edit_user = None
-        if 'edit' in query_params:
-            user_id = query_params['edit'][0]
-            if user_id.isdigit():
-                edit_user = fetch_user_by_id(user_id)
-
-        # Status banner set by the POST redirect (?msg=added/updated/deleted)
-        message = ""
-        msg = query_params.get('msg', [None])[0]
-        msg_id = query_params.get('id', [''])[0]
-        if msg == "added":
-            message = "User added to database!"
-        elif msg == "updated":
-            message = f"User ID {html.escape(msg_id)} updated!"
-        elif msg == "deleted":
-            message = f"User ID {html.escape(msg_id)} deleted!"
-
+        query_params = parse_qs(urlparse(self.path).query)
+        message, edit_user = resolve_get(query_params)
         self.send_response(200)
         self.send_header("Content-type", "text/html; charset=utf-8")
         self.end_headers()
-
-        response_html = render_page(message=message, edit_user=edit_user)
-        self.wfile.write(response_html.encode("utf-8"))
+        self.wfile.write(render_page(message=message, edit_user=edit_user).encode("utf-8"))
     def do_POST(self):
         try:
             content_length = int(self.headers.get('Content-Length') or 0)
@@ -523,40 +623,21 @@ class FormHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         post_data = self.rfile.read(content_length).decode('utf-8')
-        parsed_data = parse_qs(post_data)
-        action = parsed_data.get('action', ['add'])[0]
-        # Redirect after every POST (Post/Redirect/Get): the browser gets a
-        # response immediately, and a refresh never resubmits the form.
-        if action == "add":
-            name = parsed_data.get('name', [''])[0]
-            email = parsed_data.get('email', [''])[0]
-            password = parsed_data.get('password', [''])[0]
-            save_to_database(name, email, password)
-            location = "/?msg=added"
-        elif action == "update":
-            user_id = parsed_data.get('id', [''])[0]
-            name = parsed_data.get('name', [''])[0]
-            email = parsed_data.get('email', [''])[0]
-            password = parsed_data.get('password', [''])[0]
-            update_in_database(user_id, name, email, password)
-            location = "/?msg=updated&id=" + quote(user_id, safe='')
-        elif action == "delete":
-            user_id = parsed_data.get('id', [''])[0]
-            delete_from_database(user_id)
-            location = "/?msg=deleted&id=" + quote(user_id, safe='')
-        else:
-            location = "/"
+        location = handle_form_action(parse_qs(post_data))
         self.send_response(303)
         self.send_header("Location", location)
         self.end_headers()
 
 
 if __name__ == "__main__":
-    server_address = ('', 8000)
+    # Hosts assign the port through the environment; default 8000 keeps
+    # local runs working unchanged.
+    port = int(os.environ.get("PORT", "8000"))
+    server_address = ('', port)
     httpd = HTTPServer(server_address, FormHandler)
 
     print("Native Python server actively listening...")
-    print("Go to http://localhost:8000 inside your web browser to manage data.")
+    print(f"Go to http://localhost:{port} inside your web browser to manage data.")
 
     try:
         httpd.serve_forever()
